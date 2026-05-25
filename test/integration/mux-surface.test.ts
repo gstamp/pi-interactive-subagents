@@ -9,6 +9,7 @@
  *   cmux bash -c 'npm run test:integration'
  *   tmux new 'npm run test:integration'
  *   zellij --session pi  # then run: npm run test:integration
+ *   herdr  # then run: npm run test:integration
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -45,7 +46,7 @@ const FOCUS_TEST_SHELL_READY_DELAY_MS = Number(process.env.PI_SUBAGENT_SHELL_REA
 
 if (backends.length === 0) {
   console.log("⚠️  No mux backend available — skipping mux-surface integration tests");
-  console.log("   Run inside cmux or tmux to enable these tests.");
+  console.log("   Run inside cmux, tmux, zellij, or herdr to enable these tests.");
 }
 
 for (const backend of backends) {
@@ -63,7 +64,10 @@ for (const backend of backends) {
       restoreBackend(prevMux);
     });
 
-    it("keeps focus on the active surface while creating and targeting subagent surfaces", async () => {
+    const focusTest = backend === "herdr" ? it.skip : it;
+    focusTest(
+      "keeps focus on the active surface while creating and targeting subagent surfaces",
+      async () => {
       const anchor = createTrackedSurfaceSplit(env, "focus-anchor", "right");
       await sleep(1000);
 
@@ -96,7 +100,8 @@ for (const backend of backends) {
         waitForScreen(childB, new RegExp(`FOCUS_B_${markerB}`), 20_000, 50),
       ]);
       assert.equal(getFocusedSurface(backend), anchor);
-    });
+      },
+    );
 
     it("creates a surface, sends a command, reads output, and closes it", async () => {
       const surface = createTrackedSurface(env, "echo-test");

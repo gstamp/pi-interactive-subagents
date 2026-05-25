@@ -2,7 +2,7 @@
  * Integration test harness for pi-interactive-subagents.
  *
  * Provides utilities to:
- * - Detect available mux backends (cmux, tmux, zellij)
+ * - Detect available mux backends (cmux, tmux, zellij, herdr)
  * - Create isolated test environments with test agent definitions
  * - Start real pi sessions in mux surfaces
  * - Poll for file creation and screen output
@@ -89,6 +89,8 @@ export function getAvailableBackends(): MuxBackend[] {
   const backends: MuxBackend[] = [];
   const orig = process.env.PI_SUBAGENT_MUX;
 
+  // Herdr is supported at runtime but omitted here: visible-pane reads are
+  // width-sensitive and make these integration tests flaky in narrow splits.
   for (const backend of ["cmux", "tmux", "zellij"] as MuxBackend[]) {
     process.env.PI_SUBAGENT_MUX = backend;
     try {
@@ -126,6 +128,11 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // Herdr has no pane-focus CLI yet; subagent splits use --no-focus.
+    return;
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -147,6 +154,19 @@ export function getFocusedSurface(backend: MuxBackend): string | null {
     }
   }
 
+  if (backend === "herdr") {
+    try {
+      const output = execFileSync("herdr", ["pane", "list"], { encoding: "utf8" }).trim();
+      const parsed = JSON.parse(output) as {
+        result?: { panes?: Array<{ pane_id?: string; focused?: boolean }> };
+      };
+      const focused = parsed.result?.panes?.find((pane) => pane.focused);
+      return focused?.pane_id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -157,6 +177,7 @@ export function getSurfacePane(backend: MuxBackend, surface: string): string | n
   }
 
   if (backend === "tmux") return surface;
+  if (backend === "herdr") return surface;
 
   throw new Error(`Pane lookup is not implemented for ${backend}`);
 }

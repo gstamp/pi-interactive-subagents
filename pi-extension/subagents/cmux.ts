@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "herdr";
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -43,7 +43,8 @@ function hasCommand(command: string): boolean {
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm" || pref === "herdr")
+    return pref;
   return null;
 }
 
@@ -63,6 +64,10 @@ function isWezTermRuntimeAvailable(): boolean {
   return !!process.env.WEZTERM_UNIX_SOCKET && hasCommand("wezterm");
 }
 
+function isHerdrRuntimeAvailable(): boolean {
+  return !!process.env.HERDR_ENV && hasCommand("herdr");
+}
+
 export function isCmuxAvailable(): boolean {
   return isCmuxRuntimeAvailable();
 }
@@ -79,14 +84,20 @@ export function isWezTermAvailable(): boolean {
   return isWezTermRuntimeAvailable();
 }
 
+export function isHerdrAvailable(): boolean {
+  return isHerdrRuntimeAvailable();
+}
+
 export function getMuxBackend(): MuxBackend | null {
   const pref = muxPreference();
   if (pref === "cmux") return isCmuxRuntimeAvailable() ? "cmux" : null;
   if (pref === "tmux") return isTmuxRuntimeAvailable() ? "tmux" : null;
   if (pref === "zellij") return isZellijRuntimeAvailable() ? "zellij" : null;
   if (pref === "wezterm") return isWezTermRuntimeAvailable() ? "wezterm" : null;
+  if (pref === "herdr") return isHerdrRuntimeAvailable() ? "herdr" : null;
 
   if (isCmuxRuntimeAvailable()) return "cmux";
+  if (isHerdrRuntimeAvailable()) return "herdr";
   if (isTmuxRuntimeAvailable()) return "tmux";
   if (isZellijRuntimeAvailable()) return "zellij";
   if (isWezTermRuntimeAvailable()) return "wezterm";
@@ -111,7 +122,10 @@ export function muxSetupHint(): string {
   if (pref === "wezterm") {
     return "Start pi inside WezTerm.";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
+  if (pref === "herdr") {
+    return "Start pi inside Herdr (`herdr`, then run `pi`).";
+  }
+  return "Start pi inside cmux (`cmux pi`), Herdr (`herdr`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
 }
 
 function requireMuxBackend(): MuxBackend {
@@ -197,6 +211,126 @@ async function zellijActionAsync(args: string[], surface?: string): Promise<stri
     env: zellijEnv(surface),
   });
   return stdout;
+}
+
+type HerdrCliResponse = {
+  error?: { code?: string; message?: string };
+  result?: Record<string, unknown>;
+};
+
+function herdrCli(args: string[]): HerdrCliResponse {
+  const output = execFileSync("herdr", args, { encoding: "utf8" }).trim();
+  if (!output) {
+    // pane run, send-text, and some other commands return no stdout on success.
+    return { result: { type: "ok" } };
+  }
+
+  let parsed: HerdrCliResponse;
+  try {
+    parsed = JSON.parse(output) as HerdrCliResponse;
+  } catch {
+    throw new Error(`Unexpected herdr JSON for: herdr ${args.join(" ")}: ${output}`);
+  }
+
+  if (parsed.error) {
+    const message =
+      typeof parsed.error.message === "string"
+        ? parsed.error.message
+        : JSON.stringify(parsed.error);
+    throw new Error(`herdr ${args.join(" ")} failed: ${message}`);
+  }
+
+  return parsed;
+}
+
+export function parseHerdrPaneIdFromSplit(response: HerdrCliResponse, context: string): string {
+  const pane = response.result?.pane;
+  const paneId =
+    pane && typeof pane === "object" && "pane_id" in pane
+      ? (pane as { pane_id?: unknown }).pane_id
+      : undefined;
+  if (typeof paneId !== "string" || !paneId) {
+    throw new Error(`Unexpected herdr pane id from ${context}: ${JSON.stringify(response)}`);
+  }
+  return paneId;
+}
+
+export function stripAnsi(text: string): string {
+  return text.replace(/\u001b\][^\u0007]*\u0007|\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+export function herdrSplitDirection(direction: "left" | "right" | "up" | "down"): "right" | "down" {
+  return direction === "left" || direction === "right" ? "right" : "down";
+}
+
+function herdrReadPane(surface: string, lines: number): string {
+  const output = execFileSync(
+    "herdr",
+    ["pane", "read", surface, "--source", "visible", "--lines", String(Math.max(1, lines))],
+    { encoding: "utf8" },
+  );
+
+  const trimmed = output.trim();
+  if (!trimmed.startsWith("{")) {
+    return tailLines(stripAnsi(output), lines);
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as HerdrCliResponse;
+    if (parsed.error) {
+      const message =
+        typeof parsed.error.message === "string"
+          ? parsed.error.message
+          : JSON.stringify(parsed.error);
+      throw new Error(`herdr pane read failed: ${message}`);
+    }
+    const read = parsed.result?.read ?? parsed.result?.output;
+    if (read && typeof read === "object" && "text" in read) {
+      const text = (read as { text?: unknown }).text;
+      return typeof text === "string" ? tailLines(stripAnsi(text), lines) : "";
+    }
+    if (typeof read === "string") {
+      return tailLines(stripAnsi(read), lines);
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return tailLines(stripAnsi(output), lines);
+    }
+    throw error;
+  }
+
+  return tailLines(stripAnsi(output), lines);
+}
+
+function createHerdrSplitPane(
+  name: string,
+  direction: "left" | "right" | "up" | "down",
+  fromSurface?: string,
+): string {
+  const parentPane = fromSurface ?? process.env.HERDR_PANE_ID;
+  if (!parentPane) {
+    throw new Error("HERDR_PANE_ID not set");
+  }
+
+  const response = herdrCli([
+    "pane",
+    "split",
+    parentPane,
+    "--direction",
+    herdrSplitDirection(direction),
+    "--cwd",
+    process.cwd(),
+    "--no-focus",
+  ]);
+  const paneId = parseHerdrPaneIdFromSplit(response, "pane split");
+
+  try {
+    herdrCli(["pane", "rename", paneId, name]);
+  } catch {
+    // Optional — pane label is cosmetic.
+  }
+
+  return paneId;
 }
 
 /** Tracked subagent pane for cmux — reused across subagent launches. */
@@ -749,7 +883,7 @@ function createCmuxSplitSurface(
  * For zellij: chooses a tab-aware tiled or stacked placement.
  * For tmux/wezterm: falls back to split behavior.
  *
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w…-2` in herdr).
  */
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
@@ -776,9 +910,14 @@ export function createSurface(name: string): string {
     return createZellijSurface(name);
   }
 
-  // On tmux, target the parent pi's pane so splits follow the agent, not the user's focus.
+  // On tmux/herdr, target the parent pi's pane so splits follow the agent, not the user's focus.
   // See https://github.com/HazAT/pi-interactive-subagents/issues/12
-  const fromSurface = backend === "tmux" ? process.env.TMUX_PANE : undefined;
+  const fromSurface =
+    backend === "tmux"
+      ? process.env.TMUX_PANE
+      : backend === "herdr"
+        ? process.env.HERDR_PANE_ID
+        : undefined;
   return createSurfaceSplit(name, "right", fromSurface);
 }
 
@@ -810,7 +949,7 @@ function createSurfaceInPane(name: string, pane: string): string {
 
 /**
  * Create a new split in the given direction from an optional source pane.
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `w…-2` in herdr).
  */
 export function createSurfaceSplit(
   name: string,
@@ -821,6 +960,10 @@ export function createSurfaceSplit(
 
   if (backend === "cmux") {
     return createCmuxSplitSurface(name, direction, fromSurface).surface;
+  }
+
+  if (backend === "herdr") {
+    return createHerdrSplitPane(name, direction, fromSurface);
   }
 
   if (backend === "tmux") {
@@ -941,6 +1084,13 @@ export function renameCurrentTab(title: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    const paneId = process.env.HERDR_PANE_ID;
+    if (!paneId) throw new Error("HERDR_PANE_ID not set");
+    herdrCli(["pane", "rename", paneId, title]);
+    return;
+  }
+
   // zellij: rename the agent's own pane, not the whole tab. In multi-pane layouts,
   // rename-tab clobbers the user's tab title whenever a subagent starts or /plan runs.
   // Closes #21.
@@ -996,6 +1146,25 @@ export function renameWorkspace(title: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    const paneId = process.env.HERDR_PANE_ID;
+    if (!paneId) throw new Error("HERDR_PANE_ID not set");
+    try {
+      const info = herdrCli(["pane", "get", paneId]);
+      const pane = info.result?.pane;
+      const workspaceId =
+        pane && typeof pane === "object" && "workspace_id" in pane
+          ? (pane as { workspace_id?: unknown }).workspace_id
+          : undefined;
+      if (typeof workspaceId === "string" && workspaceId) {
+        herdrCli(["workspace", "rename", workspaceId, title]);
+      }
+    } catch {
+      // Optional — workspace label is cosmetic.
+    }
+    return;
+  }
+
   // Skip session rename for zellij. rename-session renames the socket file
   // but the ZELLIJ_SESSION_NAME env var in the parent process keeps the old
   // name, so all subsequent `zellij action ...` CLI calls fail with
@@ -1033,6 +1202,11 @@ export function sendCommand(surface: string, command: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    herdrCli(["pane", "run", surface, command]);
+    return;
+  }
+
   zellijActionSync(["write-chars", command], surface);
   zellijActionSync(["write", "13"], surface);
 }
@@ -1057,6 +1231,11 @@ export function sendEscape(surface: string): void {
     execFileSync("wezterm", ["cli", "send-text", "--pane-id", surface, "--no-paste", "\u001b"], {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    herdrCli(["pane", "send-text", surface, "\u001b"]);
     return;
   }
 
@@ -1132,6 +1311,10 @@ export function readScreen(surface: string, lines = 50): string {
     return tailLines(raw, lines);
   }
 
+  if (backend === "herdr") {
+    return herdrReadPane(surface, lines);
+  }
+
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
   // The ZELLIJ_PANE_ID env var doesn't reliably target other panes for dump-screen,
   // and --path may silently fail to create the file. Stdout capture is robust.
@@ -1177,6 +1360,10 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
     return tailLines(stdout, lines);
   }
 
+  if (backend === "herdr") {
+    return herdrReadPane(surface, lines);
+  }
+
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
   const paneId = zellijPaneId(surface);
   const { stdout } = await execFileAsync(
@@ -1209,6 +1396,18 @@ export function closeSurface(surface: string): void {
     execFileSync("wezterm", ["cli", "kill-pane", "--pane-id", surface], {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    try {
+      herdrCli(["pane", "close", surface]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes("pane_not_found") && !message.includes("not found")) {
+        throw error;
+      }
+    }
     return;
   }
 

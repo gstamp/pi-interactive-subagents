@@ -21,6 +21,9 @@ import {
   shellEscape,
   isCmuxAvailable,
   isWezTermAvailable,
+  isHerdrAvailable,
+  herdrSplitDirection,
+  parseHerdrPaneIdFromSplit,
   parseCmuxFocusedSnapshot,
   parseCmuxFocusedSnapshotFromJson,
   parseCmuxJson,
@@ -2373,6 +2376,46 @@ describe("cmux.ts", () => {
     it("returns boolean based on WEZTERM_UNIX_SOCKET", () => {
       const result = isWezTermAvailable();
       assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("isHerdrAvailable", () => {
+    it("returns boolean based on HERDR_ENV", () => {
+      const result = isHerdrAvailable();
+      assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("herdrSplitDirection", () => {
+    it("maps horizontal directions to right", () => {
+      assert.equal(herdrSplitDirection("left"), "right");
+      assert.equal(herdrSplitDirection("right"), "right");
+    });
+
+    it("maps vertical directions to down", () => {
+      assert.equal(herdrSplitDirection("up"), "down");
+      assert.equal(herdrSplitDirection("down"), "down");
+    });
+  });
+
+  describe("parseHerdrPaneIdFromSplit", () => {
+    it("extracts pane_id from split responses", () => {
+      const paneId = parseHerdrPaneIdFromSplit(
+        {
+          result: {
+            pane: { pane_id: "wabc-2" },
+          },
+        },
+        "test",
+      );
+      assert.equal(paneId, "wabc-2");
+    });
+
+    it("throws when pane_id is missing", () => {
+      assert.throws(
+        () => parseHerdrPaneIdFromSplit({ result: { pane: {} } }, "test"),
+        /Unexpected herdr pane id/,
+      );
     });
   });
 });
